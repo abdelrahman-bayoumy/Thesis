@@ -6,18 +6,24 @@ import torch
 import torchvision.transforms as T
 
 class KaggleMathOCRDataset(Dataset):
-    def __init__(self, index_csv, root_dir, char2id, image_dirname="background_images", transform=None):
+    def __init__(self, root_dir, char2id, index_csv=None, rows=None, image_dirname="background_images", transform=None):
+        if rows is None and index_csv is None:
+            raise ValueError("Either rows or index_csv must be provided")
         self.root_dir = root_dir
         self.image_dirname = image_dirname
         self.char2id = char2id
 
-        with open(index_csv, newline="", encoding="utf-8") as f:
-            self.rows = list(csv.DictReader(f))
+        if rows is not None:
+            self.rows = rows
+        else:
+            with open(index_csv, newline="", encoding="utf-8") as f:
+                self.rows = list(csv.DictReader(f))
 
         self.transform = transform or T.Compose([
             T.Grayscale(num_output_channels=1),
             T.Resize((128, 512)),
-            T.ToTensor()
+            T.ToTensor(),
+            T.Normalize(mean=[0.5], std=[0.5]),  # [0,1] -> [-1,1]
         ])
 
     def __len__(self):

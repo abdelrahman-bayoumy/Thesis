@@ -1,9 +1,8 @@
 import os
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
-import random
 import torch
-from torch.utils.data import DataLoader, Subset, random_split
+from torch.utils.data import DataLoader
 
 from dataset import KaggleMathOCRDataset, ctc_collate_fn
 from model import CRNN
@@ -12,13 +11,10 @@ from model import CRNN
 # -------------------------
 # CONFIG
 # -------------------------
-INDEX_CSV = "index.csv"
 ROOT_DIR = "/Users/abdelrahmanbaioumi/Downloads/archive-4"
 IMAGE_DIRNAME = "background_images"
 
 BATCH_SIZE = 8
-MAX_SAMPLES = 8000
-SEED = 42
 NUM_EXAMPLES_TO_SHOW = 10
 
 
@@ -33,63 +29,55 @@ else:
     DEVICE = "cpu"
 
 
+def _levenshtein(s1, s2):
+    if len(s1) < len(s2):
+        return _levenshtein(s2, s1)
+    if not s2:
+        return len(s1)
+    prev = list(range(len(s2) + 1))
+    for c1 in s1:
+        curr = [prev[0] + 1]
+        for j, c2 in enumerate(s2):
+            curr.append(min(prev[j + 1] + 1, curr[j] + 1, prev[j] + (c1 != c2)))
+        prev = curr
+    return prev[-1]
+
+
+def char_error_rate(predictions, targets):
+    total_dist = sum(_levenshtein(p, t) for p, t in zip(predictions, targets))
+    total_len = sum(len(t) for t in targets)
+    return total_dist / max(total_len, 1)
+
+
 def greedy_ctc_decode(log_probs, idx2char, blank_id=0, pad_id=1):
-    """
-    log_probs: [T, B, C]
-    returns: list of decoded strings, length B
-    """
-    pred_ids = log_probs.argmax(dim=-1)   # [T, B]
-    pred_ids = pred_ids.permute(1, 0)     # [B, T]
-
-    decoded_texts = []
-
+    """log_probs: [T, B, C] -> list of decoded strings, length B"""
+    pred_ids = log_probs.argmax(dim=-1).permute(1, 0)  # [B, T]
+    decoded = []
     for seq in pred_ids:
-        prev = None
-        chars = []
-
+        prev, chars = None, []
         for idx in seq.tolist():
-            # skip blanks
             if idx == blank_id:
                 prev = idx
                 continue
-
-            # CTC collapse repeated predictions
-            if idx == prev:
-                continue
-
-            # skip pad just in case
-            if idx != pad_id:
+            if idx != prev and idx != pad_id:
                 chars.append(idx2char[idx])
-
             prev = idx
-
-        decoded_texts.append("".join(chars))
-
-    return decoded_texts
+        decoded.append("".join(chars))
+    return decoded
 
 
 def decode_targets(targets, target_lengths, idx2char):
-    """
-    targets: concatenated targets [sum(lengths)]
-    target_lengths: [B]
-    returns list of ground-truth strings
-    """
-    texts = []
-    start = 0
-
+    texts, start = [], 0
     for length in target_lengths.tolist():
         seq = targets[start:start + length].tolist()
-        text = "".join(idx2char[i] for i in seq if i >= 2)   # skip BLANK/PAD
-        texts.append(text)
+        texts.append("".join(idx2char[i] for i in seq if i >= 2))
         start += length
-
     return texts
 
 
 def main():
     print(f"Using device: {DEVICE}")
 
-    # load checkpoint
     checkpoint = torch.load("best_model.pt", map_location=DEVICE)
 
     idx2char = checkpoint["idx2char"]
@@ -100,28 +88,13 @@ def main():
     print(f"Best validation loss: {checkpoint['val_loss']:.4f}")
     print(f"Vocab size: {num_classes}")
 
-    # rebuild dataset exactly like training
-    ds = KaggleMathOCRDataset(
-        index_csv=INDEX_CSV,
+    # use the exact val split stored in the checkpoint
+    val_rows = checkpoint["val_rows"]
+    val_ds = KaggleMathOCRDataset(
         root_dir=ROOT_DIR,
         char2id=char2idx,
-        image_dirname=IMAGE_DIRNAME
-    )
-
-    # same subset as training
-    if MAX_SAMPLES is not None and len(ds) > MAX_SAMPLES:
-        random.seed(SEED)
-        idxs = random.sample(range(len(ds)), k=MAX_SAMPLES)
-        ds = Subset(ds, idxs)
-
-    # same train/val split as training
-    train_size = int(0.9 * len(ds))
-    val_size = len(ds) - train_size
-
-    train_ds, val_ds = random_split(
-        ds,
-        [train_size, val_size],
-        generator=torch.Generator().manual_seed(SEED)
+        rows=val_rows,
+        image_dirname=IMAGE_DIRNAME,
     )
 
     val_loader = DataLoader(
@@ -132,34 +105,37 @@ def main():
         collate_fn=ctc_collate_fn,
     )
 
-    # load model
     model = CRNN(num_classes=num_classes).to(DEVICE)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
     shown = 0
+    all_preds, all_true = [], []
 
     with torch.no_grad():
         for images, targets, target_lengths in val_loader:
             images = images.to(DEVICE)
-
             log_probs = model(images)
 
-            pred_texts = greedy_ctc_decode(log_probs, idx2char)
-            true_texts = decode_targets(targets, target_lengths, idx2char)
+            preds = greedy_ctc_decode(log_probs, idx2char)
+            trues = decode_targets(targets, target_lengths, idx2char)
 
-            for true_text, pred_text in zip(true_texts, pred_texts):
-                print("=" * 80)
-                print("GROUND TRUTH:")
-                print(true_text)
-                print()
-                print("PREDICTION:")
-                print(pred_text)
-                print()
+            all_preds.extend(preds)
+            all_true.extend(trues)
 
-                shown += 1
-                if shown >= NUM_EXAMPLES_TO_SHOW:
-                    return
+            for true_text, pred_text in zip(trues, preds):
+                if shown < NUM_EXAMPLES_TO_SHOW:
+                    print("=" * 80)
+                    print("GROUND TRUTH:")
+                    print(true_text)
+                    print()
+                    print("PREDICTION:")
+                    print(pred_text)
+                    print()
+                    shown += 1
+
+    cer = char_error_rate(all_preds, all_true)
+    print(f"Val CER over {len(all_true)} samples: {cer:.4f}")
 
 
 if __name__ == "__main__":
